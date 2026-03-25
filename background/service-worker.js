@@ -351,13 +351,35 @@ async function processSubmission(sub) {
     const ext = detectExt(sub.programmingLanguage);
     console.log('[CF-Sync] processSubmission:', subId, '— lang:', sub.programmingLanguage, '→', ext);
 
-    // Fetch source code
+    // Fetch source code with credentials (sends login cookies)
     const pageUrl = `https://codeforces.com/contest/${contestId}/submission/${subId}`;
-    const res = await fetch(pageUrl);
+    const res = await fetch(pageUrl, {
+      credentials: 'include',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.5',
+        'Cache-Control': 'no-cache'
+      }
+    });
     console.log('[CF-Sync] submission page status:', res.status);
     const html = await res.text();
 
-    const sourceCode = extractSource(html);
+    // Diagnostic logging
+    console.log('[CF-Sync] page HTML length:', html.length);
+    console.log('[CF-Sync] has program-source-text:', html.includes('program-source-text'));
+    console.log('[CF-Sync] has submissionSourceCodePlain:', html.includes('submissionSourceCodePlain'));
+    console.log('[CF-Sync] has login form:', html.includes('handle') && html.includes('password'));
+    console.log('[CF-Sync] pre tag count:', (html.match(/<pre/g) || []).length);
+
+    // Check if redirected to login page
+    if (html.includes('name="handleOrEmail"') || (html.includes('name="handle"') && html.includes('name="password"'))) {
+      console.error('[CF-Sync] source fetch: not logged in — open codeforces.com and log in in this browser, then try again');
+      await appendError('CF source fetch: not logged in — open codeforces.com and log in');
+      return;
+    }
+
+    const sourceCode = extractCFSource(html);
     if (sourceCode === null) {
       console.error('[CF-Sync] source extraction failed for submission', subId);
       await appendError(`Source not found for submission ${subId}`);
@@ -478,7 +500,8 @@ async function processLCSubmission(sub) {
 
     let sourceCode = null;
     try {
-      sourceCode = await fetchLCSourceViaTab(sub.id);
+      sourceCode = await fetchLCSource(sub.id);
+      console.log(`[LC-Sync] source fetched directly, length: ${sourceCode.length}`);
     } catch (err) {
       console.error(`[LC-Sync] source fetch failed: ${err.message}`);
       return;
@@ -520,27 +543,114 @@ async function processLCSubmission(sub) {
   }
 }
 
-async function fetchLCSourceViaTab(submissionId) {
-  return new Promise((resolve, reject) => {
-    chrome.tabs.query({ url: 'https://leetcode.com/*' }, (tabs) => {
-      if (!tabs || tabs.length === 0) {
-        reject(new Error('No LeetCode tab open'));
-        return;
-      }
-      chrome.tabs.sendMessage(
-        tabs[0].id,
-        { type: 'FETCH_LC_SOURCE', submissionId },
-        (response) => {
-          if (chrome.runtime.lastError) {
-            reject(new Error(chrome.runtime.lastError.message));
-            return;
-          }
-          if (response?.source) resolve(response.source);
-          else reject(new Error(response?.error || 'No source returned'));
-        }
-      );
+async function getLCCsrfToken() {
+  try {
+    const cookies = await chrome.cookies.getAll({ domain: 'leetcode.com', name: 'csrftoken' });
+    if (cookies.length > 0) return cookies[0].value;
+  } catch (e) {
+    console.log('[LC-Sync] cookie read failed:', e.message);
+  }
+  try {
+    const resp = await fetch('https://leetcode.com/', {
+      credentials: 'include',
+      method: 'HEAD'
     });
-  });
+    const setCookie = resp.headers.get('set-cookie') || '';
+    const match = setCookie.match(/csrftoken=([^;]+)/);
+    if (match) return match[1];
+  } catch (e) {}
+  return '';
+}
+
+async function fetchLCSource(submissionId) {
+  // Method 1: GraphQL submissionDetails query
+  const query = `
+    query submissionDetails($submissionId: Int!) {
+      submissionDetails(submissionId: $submissionId) {
+        code
+        lang { name verboseName }
+        question { title titleSlug }
+      }
+    }
+  `;
+
+  try {
+    const csrfToken = await getLCCsrfToken();
+    const headers = {
+      'Content-Type': 'application/json',
+      'Referer': 'https://leetcode.com'
+    };
+    if (csrfToken) headers['x-csrftoken'] = csrfToken;
+
+    const resp = await fetch('https://leetcode.com/graphql/', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({
+        query,
+        variables: { submissionId: parseInt(submissionId) }
+      })
+    });
+
+    if (!resp.ok) {
+      console.log('[LC-Sync] GraphQL source fetch status:', resp.status);
+      throw new Error('GraphQL failed: ' + resp.status);
+    }
+
+    const data = await resp.json();
+    console.log('[LC-Sync] submissionDetails response:', JSON.stringify(data).substring(0, 200));
+
+    const code = data?.data?.submissionDetails?.code;
+    if (code && code.length > 0) return code;
+    throw new Error('No code in response');
+
+  } catch (err) {
+    console.log('[LC-Sync] Method 1 (GraphQL) failed:', err.message);
+
+    // Method 2: submission detail page with credentials
+    const pageResp = await fetch(
+      `https://leetcode.com/submissions/detail/${submissionId}/`,
+      {
+        credentials: 'include',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          'Accept': 'text/html,application/xhtml+xml',
+          'Referer': 'https://leetcode.com'
+        }
+      }
+    );
+
+    const html = await pageResp.text();
+    console.log('[LC-Sync] submission page length:', html.length);
+    console.log('[LC-Sync] has __NEXT_DATA__:', html.includes('__NEXT_DATA__'));
+    console.log('[LC-Sync] has submissionData:', html.includes('submissionData'));
+
+    // Try to extract from __NEXT_DATA__
+    const marker = '__NEXT_DATA__';
+    const idx = html.indexOf(marker);
+    if (idx !== -1) {
+      try {
+        const jsonStart = html.indexOf('{', idx);
+        let depth = 0, jsonEnd = jsonStart;
+        for (let i = jsonStart; i < Math.min(html.length, jsonStart + 500000); i++) {
+          if (html[i] === '{') depth++;
+          else if (html[i] === '}') {
+            depth--;
+            if (depth === 0) { jsonEnd = i + 1; break; }
+          }
+        }
+        const json = JSON.parse(html.substring(jsonStart, jsonEnd));
+        const code = json?.props?.pageProps?.submissionData?.code
+                  || json?.props?.pageProps?.submission?.code
+                  || json?.props?.initialState?.submissionDetail?.submissionDetail?.code;
+        if (code) return code;
+      } catch (e) {
+        console.log('[LC-Sync] JSON parse error:', e.message);
+      }
+    }
+
+    throw new Error('All LC source methods failed');
+  }
 }
 
 async function fetchLCProblem(titleSlug) {
@@ -607,23 +717,75 @@ function buildLCCommentHeader(sub, problem, ext) {
 
 // --- HTML source extraction (regex — no DOM in service workers) ---
 
-function extractSource(html) {
-  const match = html.match(/<pre\s[^>]*id=["']program-source-text["'][^>]*>([\s\S]*?)<\/pre>/);
-  if (!match) return null;
-  return decodeHTMLEntities(match[1]);
+function decodeHtmlEntities(text) {
+  return text
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
+    .replace(/&#39;/g, "'")
+    .replace(/&#x27;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&nbsp;/g, ' ');
 }
 
-function decodeHTMLEntities(str) {
-  const entities = {
-    '&amp;': '&',
-    '&lt;': '<',
-    '&gt;': '>',
-    '&quot;': '"',
-    '&#39;': "'",
-    '&#x27;': "'",
-    '&nbsp;': ' '
-  };
-  return str.replace(/&(?:amp|lt|gt|quot|#39|#x27|nbsp);/g, (m) => entities[m] || m);
+function extractCFSource(html) {
+  // Method 1: standard id="program-source-text"
+  let idx = html.indexOf('id="program-source-text"');
+  if (idx !== -1) {
+    const tagEnd = html.indexOf('>', idx);
+    const contentStart = tagEnd + 1;
+    const contentEnd = html.indexOf('</pre>', contentStart);
+    if (contentEnd !== -1 && contentEnd > contentStart) {
+      const raw = html.substring(contentStart, contentEnd).trim();
+      if (raw.length > 10) return decodeHtmlEntities(raw);
+    }
+  }
+
+  // Method 2: submissionSourceCodePlain (newer CF layout)
+  idx = html.indexOf('submissionSourceCodePlain');
+  if (idx !== -1) {
+    const start = html.indexOf('>', idx) + 1;
+    const end = html.indexOf('</pre>', start);
+    if (end !== -1 && end > start) {
+      const raw = html.substring(start, end).trim();
+      if (raw.length > 10) return decodeHtmlEntities(raw);
+    }
+  }
+
+  // Method 3: <pre> inside div with class containing "source"
+  idx = html.indexOf('class="source"');
+  if (idx === -1) idx = html.indexOf("class='source'");
+  if (idx !== -1) {
+    const preStart = html.indexOf('<pre', idx);
+    if (preStart !== -1) {
+      const contentStart = html.indexOf('>', preStart) + 1;
+      const contentEnd = html.indexOf('</pre>', contentStart);
+      if (contentEnd !== -1) {
+        const raw = html.substring(contentStart, contentEnd).trim();
+        if (raw.length > 10) return decodeHtmlEntities(raw);
+      }
+    }
+  }
+
+  // Method 4: any <pre> tag with substantial content (skip short ones)
+  let searchFrom = 0;
+  let preCount = 0;
+  while (true) {
+    idx = html.indexOf('<pre', searchFrom);
+    if (idx === -1) break;
+    const contentStart = html.indexOf('>', idx) + 1;
+    const contentEnd = html.indexOf('</pre>', contentStart);
+    if (contentEnd !== -1) {
+      const raw = html.substring(contentStart, contentEnd).trim();
+      preCount++;
+      if (raw.length > 100 && preCount >= 3) {
+        return decodeHtmlEntities(raw);
+      }
+    }
+    searchFrom = idx + 1;
+  }
+
+  return null;
 }
 
 // --- GitHub push ---

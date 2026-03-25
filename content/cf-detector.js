@@ -63,55 +63,5 @@ if (window.location.hostname === 'leetcode.com') {
 
   window.addEventListener('beforeunload', () => lcObserver.disconnect());
 
-  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (message.type === 'FETCH_LC_SOURCE') {
-      const url = `https://leetcode.com/submissions/detail/${message.submissionId}/`;
-      fetch(url, { credentials: 'include' })
-        .then(r => r.text())
-        .then(html => {
-          let source = null;
-
-          const marker = '__NEXT_DATA__';
-          const idx = html.indexOf(marker);
-          if (idx !== -1) {
-            try {
-              const jsonStart = html.indexOf('{', idx);
-              let depth = 0;
-              let jsonEnd = jsonStart;
-              for (let i = jsonStart; i < html.length; i++) {
-                if (html[i] === '{') depth++;
-                else if (html[i] === '}') {
-                  depth--;
-                  if (depth === 0) { jsonEnd = i + 1; break; }
-                }
-              }
-              const json = JSON.parse(html.substring(jsonStart, jsonEnd));
-              source = json?.props?.pageProps?.submissionData?.code
-                    || json?.props?.pageProps?.submission?.code
-                    || json?.query?.submissionData?.code;
-            } catch (e) {
-              console.log('[LC-Sync content] JSON parse failed:', e.message);
-            }
-          }
-
-          if (!source) {
-            const parser = new DOMParser();
-            const doc = parser.parseFromString(html, 'text/html');
-            const el = doc.querySelector('pre')
-                     || doc.querySelector('textarea');
-            if (el) source = el.textContent;
-          }
-
-          if (source) {
-            sendResponse({ source: source.trim() });
-          } else {
-            sendResponse({ error: 'could not extract LC source' });
-          }
-        })
-        .catch(err => sendResponse({ error: err.message }));
-      return true;
-    }
-  });
-
   console.log('[LC-Sync detector] content script loaded, watching for verdicts');
 }

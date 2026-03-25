@@ -165,7 +165,63 @@ $('#clear-log-btn').addEventListener('click', () => {
   });
 });
 
+// --- Login status checks ---
+
+async function checkLoginStatus() {
+  const cfEl = $('#cf-login-status');
+  const lcEl = $('#lc-login-status');
+
+  // Check CF login
+  try {
+    const handle = $('#cfHandle').value.trim();
+    if (!handle) {
+      cfEl.textContent = 'no handle set';
+      cfEl.className = 'status-msg err';
+    } else {
+      const resp = await fetch(
+        `https://codeforces.com/api/user.info?handles=${encodeURIComponent(handle)}`,
+        { credentials: 'include' }
+      );
+      const data = await resp.json();
+      if (data.status === 'OK') {
+        cfEl.textContent = 'logged in';
+        cfEl.className = 'status-msg ok';
+      } else {
+        cfEl.textContent = 'not logged in';
+        cfEl.className = 'status-msg err';
+      }
+    }
+  } catch {
+    cfEl.textContent = 'not logged in';
+    cfEl.className = 'status-msg err';
+  }
+
+  // Check LC login
+  try {
+    const resp = await fetch('https://leetcode.com/graphql/', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query: 'query { userStatus { isSignedIn username } }'
+      })
+    });
+    const data = await resp.json();
+    if (data?.data?.userStatus?.isSignedIn) {
+      lcEl.textContent = 'logged in as ' + data.data.userStatus.username;
+      lcEl.className = 'status-msg ok';
+    } else {
+      lcEl.textContent = 'not logged in';
+      lcEl.className = 'status-msg err';
+    }
+  } catch {
+    lcEl.textContent = 'not logged in';
+    lcEl.className = 'status-msg err';
+  }
+}
+
 // --- Init ---
 
 loadSettings();
 renderStatus();
+setTimeout(checkLoginStatus, 500);

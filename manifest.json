@@ -5,7 +5,8 @@
   "description": "Automatically commits accepted Codeforces and LeetCode submissions to your GitHub repository.",
   "permissions": [
     "storage",
-    "alarms"
+    "alarms",
+    "cookies"
   ],
   "host_permissions": [
     "https://codeforces.com/*",

@@ -123,6 +123,23 @@ button:hover {
   border-top: 1px solid #333;
 }
 
+#login-status {
+  margin: 10px 0;
+  padding: 8px;
+  background: #222;
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+#login-status div {
+  padding: 2px 0;
+  color: #aaa;
+}
+
+#login-status span {
+  font-weight: 600;
+}
+
 hr {
   border: none;
   border-top: 1px solid #333;
