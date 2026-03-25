@@ -251,7 +251,7 @@ chrome.runtime.onInstalled.addListener(() => {
   chrome.alarms.create('cf-poll', { periodInMinutes: 5 });
 
   chrome.storage.local.get(
-    ['seenSubmissions', 'pushLog', 'errorLog', 'todayPushCount', 'lastPushDate', 'v2migrated'],
+    ['seenSubmissions', 'seenLCSubmissions', 'pushLog', 'errorLog', 'todayPushCount', 'lastPushDate', 'v2migrated', 'lcUsername'],
     (data) => {
       const updates = {};
 
@@ -263,10 +263,12 @@ chrome.runtime.onInstalled.addListener(() => {
       }
 
       if (!data.seenSubmissions && !updates.seenSubmissions) updates.seenSubmissions = [];
+      if (!data.seenLCSubmissions) updates.seenLCSubmissions = [];
       if (!data.pushLog) updates.pushLog = [];
       if (!data.errorLog) updates.errorLog = [];
       if (data.todayPushCount === undefined) updates.todayPushCount = 0;
       if (!data.lastPushDate) updates.lastPushDate = '';
+      if (data.lcUsername === undefined) updates.lcUsername = '';
 
       if (Object.keys(updates).length > 0) {
         chrome.storage.local.set(updates);
@@ -279,6 +281,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   console.log('[CF-Sync] alarm fired:', alarm.name);
   if (alarm.name === 'cf-poll') {
     pollCF();
+    pollLeetCode();
   }
 });
 
@@ -380,11 +383,226 @@ async function processSubmission(sub) {
 
     const slug = slugify(problemName);
     console.log('[CF-Sync] source extracted, length:', sourceCode.length, '— pushing to GitHub as', slug + '.' + ext);
-    await pushToGitHub(sub, ext, slug, fullContent);
+
+    // Build file path with IST date
+    const offsetMs = (5 * 60 + 30) * 60 * 1000;
+    const ist = new Date(sub.creationTimeSeconds * 1000 + offsetMs);
+    const year  = ist.getUTCFullYear();
+    const month = String(ist.getUTCMonth() + 1).padStart(2, '0');
+    const date  = String(ist.getUTCDate()).padStart(2, '0');
+    const filePath = `codeforces/${year}/${month}/${date}/${slug}.${ext}`;
+    const commitMsg = `[CF] ${problemIndex} from contest ${contestId} — AC`;
+
+    await pushToGitHub(filePath, fullContent, commitMsg, sub.id, 'seenSubmissions');
   } catch (err) {
     console.error('[CF-Sync] processSubmission error:', err.message, err.stack);
     await appendError(err.message);
   }
+}
+
+// --- Part D: LeetCode polling ---
+
+async function pollLeetCode() {
+  try {
+    console.log('[LC-Sync] pollLeetCode() started');
+    const stored = await chrome.storage.local.get([
+      'lcUsername',
+      'seenLCSubmissions',
+      'lcBackoffUntil'
+    ]);
+
+    const username = stored.lcUsername;
+    if (!username || username.trim() === '') {
+      console.log('[LC-Sync] no LC username configured, skipping');
+      return;
+    }
+
+    if (stored.lcBackoffUntil && Date.now() < stored.lcBackoffUntil) {
+      console.log('[LC-Sync] in backoff period, skipping');
+      return;
+    }
+
+    const seen = stored.seenLCSubmissions || [];
+
+    const resp = await fetch('https://leetcode.com/graphql', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query: `query recentAcSubmissions($username: String!, $limit: Int!) {
+          recentAcSubmissionList(username: $username, limit: $limit) {
+            id title titleSlug timestamp lang
+          }
+        }`,
+        variables: { username: username.trim(), limit: 20 }
+      })
+    });
+
+    if (!resp.ok) {
+      if (resp.status === 429) {
+        await chrome.storage.local.set({ lcBackoffUntil: Date.now() + 60000 });
+      }
+      console.error('[LC-Sync] GraphQL request failed:', resp.status);
+      return;
+    }
+
+    const data = await resp.json();
+    const submissions = data?.data?.recentAcSubmissionList || [];
+    console.log(`[LC-Sync] found ${submissions.length} recent AC submissions`);
+
+    const newSubs = submissions.filter(s => !seen.includes(String(s.id)));
+    console.log(`[LC-Sync] ${newSubs.length} new to process`);
+
+    for (const sub of newSubs) {
+      await processLCSubmission(sub);
+    }
+
+    console.log('[LC-Sync] pollLeetCode() finished');
+  } catch (err) {
+    console.error('[LC-Sync] pollLeetCode error:', err.message, err.stack);
+  }
+}
+
+async function processLCSubmission(sub) {
+  try {
+    console.log(`[LC-Sync] processing: ${sub.id} — ${sub.title} — ${sub.lang}`);
+
+    const langMap = {
+      cpp: 'cpp', c: 'c', java: 'java',
+      python: 'py', python3: 'py', pypy: 'py', pypy3: 'py',
+      javascript: 'js', typescript: 'ts',
+      kotlin: 'kt', rust: 'rs', golang: 'go',
+      csharp: 'cs', swift: 'swift', scala: 'scala',
+      ruby: 'rb', php: 'php'
+    };
+    const ext = langMap[sub.lang] || 'txt';
+
+    let sourceCode = null;
+    try {
+      sourceCode = await fetchLCSourceViaTab(sub.id);
+    } catch (err) {
+      console.error(`[LC-Sync] source fetch failed: ${err.message}`);
+      return;
+    }
+
+    if (!sourceCode || sourceCode.trim().length === 0) {
+      console.error(`[LC-Sync] empty source for submission ${sub.id}`);
+      return;
+    }
+
+    let problemData = null;
+    try {
+      problemData = await fetchLCProblem(sub.titleSlug);
+    } catch (err) {
+      console.log(`[LC-Sync] problem fetch failed, continuing without: ${err.message}`);
+    }
+
+    const header = buildLCCommentHeader(sub, problemData, ext);
+    const fullContent = header + '\n\n' + sourceCode;
+
+    const offsetMs = (5 * 60 + 30) * 60 * 1000;
+    const ist = new Date(parseInt(sub.timestamp) * 1000 + offsetMs);
+    const year  = ist.getUTCFullYear();
+    const month = String(ist.getUTCMonth() + 1).padStart(2, '0');
+    const date  = String(ist.getUTCDate()).padStart(2, '0');
+    const slug  = slugify(sub.title);
+
+    const filePath = `leetcode/${year}/${month}/${date}/${slug}.${ext}`;
+
+    await pushToGitHub(
+      filePath,
+      fullContent,
+      `[LC] ${sub.title} — Accepted`,
+      sub.id,
+      'seenLCSubmissions'
+    );
+  } catch (err) {
+    console.error(`[LC-Sync] processLCSubmission error: ${err.message}`, err.stack);
+  }
+}
+
+async function fetchLCSourceViaTab(submissionId) {
+  return new Promise((resolve, reject) => {
+    chrome.tabs.query({ url: 'https://leetcode.com/*' }, (tabs) => {
+      if (!tabs || tabs.length === 0) {
+        reject(new Error('No LeetCode tab open'));
+        return;
+      }
+      chrome.tabs.sendMessage(
+        tabs[0].id,
+        { type: 'FETCH_LC_SOURCE', submissionId },
+        (response) => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+            return;
+          }
+          if (response?.source) resolve(response.source);
+          else reject(new Error(response?.error || 'No source returned'));
+        }
+      );
+    });
+  });
+}
+
+async function fetchLCProblem(titleSlug) {
+  const resp = await fetch('https://leetcode.com/graphql', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      query: `query questionContent($titleSlug: String!) {
+        question(titleSlug: $titleSlug) {
+          title difficulty content
+          topicTags { name }
+          hints
+        }
+      }`,
+      variables: { titleSlug }
+    })
+  });
+  const data = await resp.json();
+  return data?.data?.question || null;
+}
+
+function buildLCCommentHeader(sub, problem, ext) {
+  const link = `https://leetcode.com/problems/${sub.titleSlug}/`;
+  const difficulty = problem?.difficulty || 'Unknown';
+  const tags = problem?.topicTags?.map(t => t.name).join(', ') || '';
+
+  let body = '';
+  if (problem?.content) {
+    body = stripHTML(problem.content);
+  }
+
+  const hints = problem?.hints?.length
+    ? problem.hints.map((h, i) => `Hint ${i + 1}: ${stripHTML(h)}`).join('\n')
+    : '';
+
+  const isPy = ext === 'py' || ext === 'rb';
+  const prefix = isPy ? '#' : ' *';
+  const open  = isPy ? '' : '/*';
+  const close = isPy ? '' : ' */';
+
+  const lines = [
+    `Problem: ${sub.title}`,
+    `Difficulty: ${difficulty}`,
+    `Link: ${link}`,
+    `Language: ${sub.lang}`,
+    `Topics: ${tags}`,
+    ``,
+    `── Problem ${'─'.repeat(44)}`,
+    ...body.split('\n').filter(l => l.trim()),
+    ``,
+  ];
+
+  if (hints) {
+    lines.push(`── Hints ${'─'.repeat(45)}`);
+    lines.push(...hints.split('\n'));
+    lines.push(``);
+  }
+
+  const bodyLines = lines.map(l => `${prefix} ${l}`).join('\n');
+
+  if (isPy) return bodyLines;
+  return open + '\n' + bodyLines + '\n' + close;
 }
 
 // --- HTML source extraction (regex — no DOM in service workers) ---
@@ -424,11 +642,7 @@ function ghHeaders(token) {
   };
 }
 
-async function pushToGitHub(sub, ext, slug, fileContent) {
-  const contestId = sub.contestId;
-  const problemIndex = sub.problem.index;
-  const subId = sub.id;
-
+async function pushToGitHub(filePath, fileContent, commitMessage, subId, seenKey) {
   try {
     const creds = await storageGet(['githubToken', 'githubOwner', 'githubRepo']);
     const token = (creds.githubToken || '').trim();
@@ -441,21 +655,13 @@ async function pushToGitHub(sub, ext, slug, fileContent) {
       return;
     }
 
-    // IST date from submission timestamp
-    const offsetMs = (5 * 60 + 30) * 60 * 1000;
-    const ist = new Date(sub.creationTimeSeconds * 1000 + offsetMs);
-    const year  = ist.getUTCFullYear();
-    const month = String(ist.getUTCMonth() + 1).padStart(2, '0');
-    const date  = String(ist.getUTCDate()).padStart(2, '0');
-
     const headers = ghHeaders(token);
-    const basePath = `${year}/${month}/${date}/${slug}.${ext}`;
-    const baseApiUrl = `https://api.github.com/repos/${owner}/${repo}/contents/${basePath}`;
+    const baseApiUrl = `https://api.github.com/repos/${owner}/${repo}/contents/${filePath}`;
 
     // Check for collision — if file already exists, append submission ID
-    let filePath = basePath;
+    let finalPath = filePath;
     let sha;
-    console.log('[CF-Sync] GitHub GET (collision check):', basePath);
+    console.log('[CF-Sync] GitHub GET (collision check):', filePath);
     try {
       sha = await fetchFileSHA(baseApiUrl, headers);
     } catch (err) {
@@ -467,10 +673,12 @@ async function pushToGitHub(sub, ext, slug, fileContent) {
     let apiUrl;
     if (sha) {
       // File exists at base path — use name with submission ID
-      filePath = `${year}/${month}/${date}/${slug}-${subId}.${ext}`;
-      apiUrl = `https://api.github.com/repos/${owner}/${repo}/contents/${filePath}`;
-      console.log('[CF-Sync] collision detected, using:', filePath);
-      // Get SHA for the new path (in case it also exists — update scenario)
+      const dotIdx = filePath.lastIndexOf('.');
+      const pathNoExt = filePath.substring(0, dotIdx);
+      const ext = filePath.substring(dotIdx);
+      finalPath = `${pathNoExt}-${subId}${ext}`;
+      apiUrl = `https://api.github.com/repos/${owner}/${repo}/contents/${finalPath}`;
+      console.log('[CF-Sync] collision detected, using:', finalPath);
       try {
         sha = await fetchFileSHA(apiUrl, headers);
       } catch (err) {
@@ -489,13 +697,13 @@ async function pushToGitHub(sub, ext, slug, fileContent) {
 
     // Build PUT body
     const body = {
-      message: `[CF] ${problemIndex} from contest ${contestId} — AC`,
+      message: commitMessage,
       content: encoded
     };
     if (sha) body.sha = sha;
 
     // PUT
-    console.log('[CF-Sync] GitHub PUT:', filePath);
+    console.log('[CF-Sync] GitHub PUT:', finalPath);
     let putRes = await fetch(apiUrl, {
       method: 'PUT',
       headers,
@@ -537,7 +745,7 @@ async function pushToGitHub(sub, ext, slug, fileContent) {
 
     // Record success
     console.log('[CF-Sync] push successful for submission', subId);
-    await recordPush(subId, problemIndex, contestId);
+    await recordPush(subId, seenKey, commitMessage);
   } catch (err) {
     console.error('[CF-Sync] pushToGitHub error:', sanitizeError(err.message), err.stack);
     await appendError(sanitizeError(err.message));
@@ -556,13 +764,13 @@ async function fetchFileSHA(apiUrl, headers) {
   throw new Error(`GitHub GET failed: ${res.status}`);
 }
 
-async function recordPush(subId, problemIndex, contestId) {
+async function recordPush(subId, seenKey, commitMessage) {
   const data = await storageGet([
-    'seenSubmissions', 'todayPushCount', 'lastPushDate', 'pushLog'
+    seenKey, 'todayPushCount', 'lastPushDate', 'pushLog'
   ]);
 
-  // Update seenSubmissions (cap at 500)
-  const seen = data.seenSubmissions || [];
+  // Update seen list (cap at 500)
+  const seen = data[seenKey] || [];
   seen.push(String(subId));
   while (seen.length > 500) seen.shift();
 
@@ -579,19 +787,19 @@ async function recordPush(subId, problemIndex, contestId) {
   // Update pushLog (cap at 50)
   const log = data.pushLog || [];
   log.push({
-    problem: problemIndex,
-    contestId: contestId,
+    message: commitMessage,
     subId: subId,
     timestamp: new Date().toISOString()
   });
   while (log.length > 50) log.shift();
 
-  await chrome.storage.local.set({
-    seenSubmissions: seen,
+  const updates = {
     todayPushCount: count,
     lastPushDate: lastDate,
     pushLog: log
-  });
+  };
+  updates[seenKey] = seen;
+  await chrome.storage.local.set(updates);
 
   // Badge
   chrome.action.setBadgeText({ text: String(count) });
@@ -604,7 +812,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   console.log('[CF-Sync] message received:', message.type);
 
   if (message.type === 'MANUAL_POLL') {
-    pollCF().then(() => {
+    Promise.all([pollCF(), pollLeetCode()]).then(() => {
       sendResponse({ status: 'done' });
     }).catch((err) => {
       console.error('[CF-Sync] MANUAL_POLL error:', err.message);
@@ -645,6 +853,43 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         await processSubmission(sub);
       } catch (err) {
         console.error('[CF-Sync] VERDICT_ACCEPTED handler error:', err.message);
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === 'LC_VERDICT_ACCEPTED') {
+    sendResponse({ status: 'processing' });
+    (async () => {
+      try {
+        await new Promise(r => setTimeout(r, 4000));
+        const stored = await chrome.storage.local.get(['lcUsername', 'seenLCSubmissions']);
+        const username = stored.lcUsername;
+        if (!username) return;
+        const seen = stored.seenLCSubmissions || [];
+        const subId = String(message.submissionId);
+        if (seen.includes(subId)) return;
+
+        const resp = await fetch('https://leetcode.com/graphql', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            query: `query recentAcSubmissions($username: String!, $limit: Int!) {
+              recentAcSubmissionList(username: $username, limit: $limit) {
+                id title titleSlug timestamp lang
+              }
+            }`,
+            variables: { username, limit: 20 }
+          })
+        });
+        const data = await resp.json();
+        const sub = data?.data?.recentAcSubmissionList?.find(
+          s => String(s.id) === subId
+        );
+        if (sub) await processLCSubmission(sub);
+        else console.log('[LC-Sync] submission not in recent list yet, will catch on next poll');
+      } catch (err) {
+        console.error('[LC-Sync] LC_VERDICT_ACCEPTED error:', err.message);
       }
     })();
     return true;

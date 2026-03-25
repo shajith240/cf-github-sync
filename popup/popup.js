@@ -1,6 +1,6 @@
 const $ = (sel) => document.querySelector(sel);
 
-const FIELDS = ['cfHandle', 'githubToken', 'githubOwner', 'githubRepo'];
+const FIELDS = ['cfHandle', 'githubToken', 'githubOwner', 'githubRepo', 'lcUsername'];
 
 // --- Helpers ---
 
@@ -71,6 +71,39 @@ $('#test-cf-btn').addEventListener('click', async () => {
   }
 });
 
+// --- Test LC connection ---
+
+$('#test-lc-btn').addEventListener('click', async () => {
+  const statusEl = $('#test-lc-status');
+  statusEl.textContent = '...';
+  statusEl.className = 'status-msg';
+
+  const username = $('#lcUsername').value.trim();
+  if (!username) {
+    showInline(statusEl, '\u2717 Enter a username first', false);
+    return;
+  }
+
+  try {
+    const resp = await fetch('https://leetcode.com/graphql', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query: `query { matchedUser(username: "${username}") { username } }`
+      })
+    });
+    const data = await resp.json();
+
+    if (data?.data?.matchedUser) {
+      showInline(statusEl, '\u2713 Username found', true);
+    } else {
+      showInline(statusEl, '\u2717 Not found', false);
+    }
+  } catch {
+    showInline(statusEl, '\u2717 Network error', false);
+  }
+});
+
 // --- Sync now ---
 
 $('#sync-now-btn').addEventListener('click', () => {
@@ -118,7 +151,7 @@ function renderStatus() {
     const recent = log.slice(-5).reverse();
     for (const entry of recent) {
       const li = document.createElement('li');
-      li.textContent = `${entry.problem} (contest ${entry.contestId}) — ${formatTime(entry.timestamp)}`;
+      li.textContent = `${entry.message || entry.problem + ' (contest ' + entry.contestId + ')'} — ${formatTime(entry.timestamp)}`;
       list.appendChild(li);
     }
   });
