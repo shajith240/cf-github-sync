@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CF→GitHub Sync</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div id="app">
+    <h1>CF→GitHub Sync</h1>
+
+    <form id="settings-form" autocomplete="off">
+      <label for="cfHandle">CF Handle</label>
+      <input type="text" id="cfHandle" placeholder="tourist" required>
+
+      <label for="githubToken">GitHub PAT</label>
+      <input type="password" id="githubToken" placeholder="ghp_..." required>
+
+      <label for="githubOwner">GitHub Owner</label>
+      <input type="text" id="githubOwner" placeholder="username" required>
+
+      <label for="githubRepo">GitHub Repo</label>
+      <input type="text" id="githubRepo" placeholder="cf-solutions" required>
+
+      <div class="section-divider">LeetCode</div>
+      <label for="lcUsername">LeetCode Username</label>
+      <input type="text" id="lcUsername" placeholder="your-leetcode-username">
+
+      <div class="btn-row">
+        <button type="submit" id="save-btn">Save</button>
+        <span id="save-status" class="status-msg"></span>
+      </div>
+    </form>
+
+    <div class="btn-row">
+      <button type="button" id="test-cf-btn">Test CF connection</button>
+      <span id="test-cf-status" class="status-msg"></span>
+    </div>
+
+    <div class="btn-row">
+      <button type="button" id="test-lc-btn">Test LC connection</button>
+      <span id="test-lc-status" class="status-msg"></span>
+    </div>
+
+    <div class="btn-row">
+      <button type="button" id="sync-now-btn">Sync now</button>
+      <span id="sync-now-status" class="status-msg"></span>
+    </div>
+
+    <hr>
+
+    <section id="status-section">
+      <h2>Status</h2>
+      <p>Last push: <span id="last-push-time">—</span></p>
+      <p>Pushes today: <span id="today-push-count">0</span></p>
+
+      <h3>Recent pushes</h3>
+      <ul id="push-log-list">
+        <li class="empty-msg">No pushes yet.</li>
+      </ul>
+
+      <button type="button" id="clear-log-btn">Clear log</button>
+    </section>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -5,3 +5,15 @@ node_modules/
 .vscode/
 CLAUDE.md
 claude.md
+.venv/
+venv/
+__pycache__/
+*.pyc
+dist/
+build/
+.next/
+.astro/
+target/
+.gradle/
+.cache/
+test-results/
